@@ -408,3 +408,30 @@ def test_oci_sharded_modality_buckets_isolate_caption_edits_from_png_layers(tmp_
         [mat2] = res2.asset_materializations_for_node("training_set")
         assert mat2.metadata["uploaded_layers"].value == 1
         assert mat2.metadata["reused_layers"].value == initial_layers - 1
+
+
+def test_oci_skips_gzip_for_incompressible_and_large_files(tmp_path, monkeypatch):
+    from appmana_dagster_common import oci_image
+
+    monkeypatch.setattr(oci_image, "DEFAULT_GZIP_MAX_BYTES", 1024)
+    src = _write_tree(
+        tmp_path / "src",
+        {
+            "model.safetensors": b"\x00\x01\x02\x03" * 64,
+            "latents.bin": b"\xff\xfe" * 64,
+            "sprite.png": b"\x89PNG\r\n\x1a\n" + b"x" * 64,
+            "small.json": '{"ok": true}\n',
+            "huge.jsonl": '{"a": 1}\n' * 300,
+        },
+    )
+    layers, _ = oci_image.plan_directory_layers(src, tmp_path / "scratch", strategy="per_file", max_layers=16)
+    by_title = {(layer.annotations or {})["org.opencontainers.image.title"]: layer for layer in layers}
+
+    for binary_name in ("model.safetensors", "latents.bin", "sprite.png", "huge.jsonl"):
+        layer = by_title[binary_name]
+        assert layer.media_type == oci_image.OCI_LAYER_TAR_MEDIA_TYPE
+        assert layer.digest == layer.diff_id
+
+    small = by_title["small.json"]
+    assert small.media_type == oci_image.OCI_LAYER_GZIP_MEDIA_TYPE
+    assert small.digest != small.diff_id

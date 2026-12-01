@@ -60,6 +60,8 @@ OCI_LAYER_GZIP_MEDIA_TYPE = "application/vnd.oci.image.layer.v1.tar+gzip"
 # and ensures instant overlayfs mount assembly in containerd.
 DEFAULT_MAX_LAYERS = 64
 UPLOAD_CHUNK_BYTES = 32 * 1024 * 1024  # 32 MiB streaming upload chunks
+DEFAULT_GZIP_MAX_BYTES = 64 * 1024 * 1024  # Skip slow single-threaded gzip above 64 MiB
+COMPRESSIBLE_TEXT_EXTENSIONS = frozenset({".txt", ".jsonl", ".json", ".toml", ".csv", ".yaml", ".yml", ".md"})
 INDEX_ANNOTATION = "io.appmana.dagster.file-index-sha256"
 
 OCI_REF_FIELDS = ("reference", "registry", "repository", "tag", "digest", "layers", "bytes", "files")
@@ -354,6 +356,30 @@ def _file_sha256(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 
+def _should_compress_layer(
+    root: pathlib.Path,
+    rel_paths: Iterable[str],
+    *,
+    max_gzip_bytes: int | None = None,
+) -> bool:
+    """Return True only when every file in the layer is a known compressible text format and the
+    layer's total uncompressed payload does not exceed `max_gzip_bytes`. Binary and already-compressed
+    formats (`.safetensors`, `.bin`, `.pt`, `.png`, `.parquet`, `.zst`, etc.) and large files are
+    emitted as raw `application/vnd.oci.image.layer.v1.tar` so push and containerd unpack skip gzip."""
+    paths = [r.strip("/") for r in rel_paths if r.strip("/")]
+    if not paths:
+        return False
+    limit = DEFAULT_GZIP_MAX_BYTES if max_gzip_bytes is None else max_gzip_bytes
+    total = 0
+    for rel in paths:
+        if posixpath.splitext(rel)[1].lower() not in COMPRESSIBLE_TEXT_EXTENSIONS:
+            return False
+        total += (root / rel).stat().st_size
+        if total > limit:
+            return False
+    return True
+
+
 def _modality_bucket(rel: str, max_layers: int) -> tuple[int, bool]:
     """Partition files into modality-isolated consistent-hash buckets (`(bucket_id, compress_gzip)`):
     - Text/metadata (`.txt`, `.jsonl`, `.json`, `.toml`, `.csv`, `.yaml`): gzip-compressed buckets `0 .. T-1`
@@ -361,7 +387,7 @@ def _modality_bucket(rel: str, max_layers: int) -> tuple[int, bool]:
     - Primary images / binary tensors: uncompressed tar buckets `T+C .. max_layers-1`
     """
     ext = posixpath.splitext(rel)[1].lower()
-    is_text = ext in (".txt", ".jsonl", ".json", ".toml", ".csv", ".yaml", ".yml", ".md")
+    is_text = ext in COMPRESSIBLE_TEXT_EXTENSIONS
     h = zlib.crc32(rel.encode("utf-8")) & 0xFFFFFFFF
     if max_layers <= 4:
         return h % max(1, max_layers), is_text
@@ -439,16 +465,12 @@ def plan_directory_layers(
                 )
                 for entry, diff_id in zip(parent_manifest["layers"], parent_manifest["diff_ids"])
             ]
-            all_text = all(
-                posixpath.splitext(r)[1].lower() in (".txt", ".jsonl", ".json", ".toml")
-                for r in changed
-            ) and bool(changed)
             delta_layer = build_deterministic_layer(
                 root,
                 changed,
                 scratch_dir / f"layer_delta_{len(base_layers)}.tar",
                 whiteouts=deleted,
-                compress=all_text,
+                compress=_should_compress_layer(root, changed),
                 annotations={"io.appmana.oci.layer-kind": "delta"},
             )
             return [*base_layers, delta_layer], file_index
@@ -478,14 +500,12 @@ def plan_directory_layers(
             if parent_file_index is not None and parent_file_index.get(rel) == file_index[rel] and rel in reusable_single:
                 layers.append(reusable_single[rel])
                 continue
-            ext = posixpath.splitext(rel)[1].lower()
-            compress = ext in (".txt", ".jsonl", ".json", ".toml", ".csv", ".yaml", ".yml")
             layers.append(
                 build_deterministic_layer(
                     root,
                     [rel],
                     scratch_dir / f"layer_{idx:03d}.tar",
-                    compress=compress,
+                    compress=_should_compress_layer(root, [rel]),
                     annotations={"org.opencontainers.image.title": rel},
                 )
             )
@@ -506,7 +526,7 @@ def plan_directory_layers(
                 root,
                 rels,
                 scratch_dir / f"layer_shard_{b_id:03d}.tar",
-                compress=comp,
+                compress=comp and _should_compress_layer(root, rels),
                 annotations={"io.appmana.oci.shard": str(b_id)},
             )
         )
