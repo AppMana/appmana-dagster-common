@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
+import json
 import os
 import pathlib
 import shutil
@@ -20,7 +21,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Callable
+from typing import Callable, Iterable
 
 import dagster as dg
 from upath import UPath
@@ -30,13 +31,15 @@ S3_MAX_ATTEMPTS = 20
 S3_RETRY_MODE = "adaptive"
 RETRY_ATTEMPTS = 5
 DEFAULT_SCRATCH_PREFIX = "dagster-dir-"
+RETAINED_MANIFEST = ".dagster_retained.json"
+INCREMENTAL_STATE_FILE = ".dagster_state.json"
 
 _S3_CLIENT_CACHE: dict[tuple[str, str, str, str], object] = {}
 _S3_CLIENT_LOCK = threading.Lock()
 
 
 def _is_missing_error(exc: Exception) -> bool:
-    if type(exc).__name__ in ("NoSuchKey", "NotFound"):
+    if isinstance(exc, (KeyError, FileNotFoundError)) or type(exc).__name__ in ("NoSuchKey", "NotFound"):
         return True
     code = str(((getattr(exc, "response", None) or {}).get("Error") or {}).get("Code", ""))
     return code in ("404", "NoSuchKey", "NotFound")
@@ -173,6 +176,131 @@ def run_bounded(
                 pass
 
 
+def matches_input_filter(
+    rel: str,
+    *,
+    include_files: Iterable[str] = (),
+    include_prefixes: Iterable[str] = (),
+    exclude_prefixes: Iterable[str] = (),
+) -> bool:
+    """Return True when relative POSIX path `rel` passes the `AssetIn` selection filters."""
+    inc_files = {f.strip("/") for f in include_files if f}
+    inc_pfxs = tuple(p.strip("/") for p in include_prefixes if p)
+    exc_pfxs = tuple(p.strip("/") for p in exclude_prefixes if p)
+    if inc_files or inc_pfxs:
+        in_exact = rel in inc_files
+        in_pfx = any(rel == p or rel.startswith(p + "/") for p in inc_pfxs)
+        if not (in_exact or in_pfx):
+            return False
+    if rel not in inc_files and exc_pfxs:
+        if any(rel == p or rel.startswith(p + "/") for p in exc_pfxs):
+            return False
+    return True
+
+
+def _extract_input_filters(context: dg.InputContext) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    meta = getattr(context, "definition_metadata", None)
+    if not meta:
+        meta = context.__dict__.get("metadata") or {}
+    inc_f = tuple(meta.get("include_files") or ())
+    inc_p = tuple(meta.get("include_prefixes") or ())
+    exc_p = tuple(meta.get("exclude_prefixes") or ())
+    return inc_f, inc_p, exc_p
+
+
+def write_incremental_markers(
+    out_dir: pathlib.Path,
+    *,
+    retained: Iterable[str] = (),
+    state: dict | None = None,
+) -> None:
+    """Record retained remote relative paths and updated incremental state inside `out_dir` for
+    `DirectoryTreeIOManager.dump_to_path` to consume and strip before syncing."""
+    out_dir = pathlib.Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ret_list = sorted({r.strip("/") for r in retained if r})
+    if ret_list:
+        (out_dir / RETAINED_MANIFEST).write_text(json.dumps(ret_list), encoding="utf-8")
+    if state is not None:
+        (out_dir / INCREMENTAL_STATE_FILE).write_text(
+            json.dumps(state, sort_keys=True, separators=(",", ":")),
+            encoding="utf-8",
+        )
+
+
+def _state_upath(base_path: UPath, asset: str, partition: str | None) -> UPath:
+    return base_path / "_incremental" / asset / f"{partition or 'all'}.json"
+
+
+def load_incremental_state(
+    base_path: UPath,
+    asset: str,
+    partition: str | None = None,
+    *,
+    s3=None,
+) -> tuple[dict, dict[str, tuple[int, str]]]:
+    """Return `(state_dict, live_remote_meta)` for `(asset, partition)` so incremental build phases can
+    safely skip regenerating items whose inputs are unchanged AND whose files still exist remotely."""
+    tree_path = base_path / asset / (partition or "all")
+    state_path = _state_upath(base_path, asset, partition)
+    state: dict = {}
+    remote_meta: dict[str, tuple[int, str]] = {}
+    if str(base_path).startswith("s3://"):
+        s3 = s3 or s3_client()
+        bucket, prefix = s3_bucket_prefix(tree_path)
+        remote_meta = retry_s3(f"list {tree_path}", lambda: s3_stored_meta(s3, bucket, prefix))
+        if not remote_meta:
+            return {}, {}
+        _, state_key = s3_bucket_prefix(state_path)
+        try:
+            raw = retry_s3(
+                f"get {state_path}",
+                lambda: s3.get_object(Bucket=bucket, Key=state_key)["Body"].read(),
+            )
+            state = json.loads(raw.decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            if not _is_missing_error(exc):
+                raise
+            state = {}
+        return state if isinstance(state, dict) else {}, remote_meta
+
+    fs = base_path.fs
+    if not fs.exists(tree_path.path):
+        return {}, {}
+    remote_meta = {rel: (sz, "") for rel, sz in fsspec_stored_sizes(fs, tree_path.path).items()}
+    if fs.exists(state_path.path):
+        try:
+            with fs.open(state_path.path, "rb") as f:
+                loaded = json.loads(f.read().decode("utf-8"))
+            if isinstance(loaded, dict):
+                state = loaded
+        except Exception:  # noqa: BLE001
+            state = {}
+    return state, remote_meta
+
+
+def _save_incremental_state(
+    base_path: UPath,
+    asset: str,
+    partition: str | None,
+    state: dict,
+    *,
+    s3=None,
+) -> None:
+    payload = json.dumps(state, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    state_path = _state_upath(base_path, asset, partition)
+    if str(base_path).startswith("s3://"):
+        s3 = s3 or s3_client()
+        bucket, state_key = s3_bucket_prefix(state_path)
+        retry_s3(f"put {state_path}", lambda: s3.put_object(Bucket=bucket, Key=state_key, Body=payload))
+        return
+    fs = base_path.fs
+    parent = str(pathlib.PurePosixPath(state_path.path).parent)
+    fs.makedirs(parent, exist_ok=True)
+    with fs.open(state_path.path, "wb") as f:
+        f.write(payload)
+
+
 def s3_sync_tree(
     obj: pathlib.Path,
     path: UPath,
@@ -180,14 +308,17 @@ def s3_sync_tree(
     *,
     s3=None,
     prior: dict[str, tuple[int, str]] | None = None,
+    retained: set[str] | None = None,
     max_workers: int = 32,
     max_in_flight: int = 128,
 ) -> dict[str, int]:
-    """Incrementally sync `obj` to `path` on S3, skipping unchanged MD5 ETags and deleting stale keys."""
+    """Incrementally sync `obj` to `path` on S3, skipping unchanged MD5 ETags, preserving `retained`
+    remote keys without re-downloading them, and deleting stale keys."""
     s3 = s3 or s3_client()
     bucket, prefix = s3_bucket_prefix(path)
     if prior is None:
         prior = retry_s3(f"list {path}", lambda: s3_stored_meta(s3, bucket, prefix))
+    kept = set(retained or ())
     root = pathlib.Path(obj)
 
     def _upload_if_changed(rel: str) -> None:
@@ -206,10 +337,11 @@ def s3_sync_tree(
         else:
             retry_s3(f"put {key}", lambda: s3.upload_file(str(src), bucket, key))
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-        run_bounded(pool, _upload_if_changed, local.keys(), max_in_flight=max_in_flight)
+    if local:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            run_bounded(pool, _upload_if_changed, local.keys(), max_in_flight=max_in_flight)
 
-    stale = [f"{prefix}/{rel}" if prefix else rel for rel in sorted(set(prior) - set(local))]
+    stale = [f"{prefix}/{rel}" if prefix else rel for rel in sorted(set(prior) - set(local) - kept)]
     for i in range(0, len(stale), 1000):
         batch = [{"Key": k} for k in stale[i : i + 1000]]
         retry_s3(
@@ -225,15 +357,53 @@ def s3_download_tree(
     dst: pathlib.Path,
     *,
     s3=None,
+    include_files: Iterable[str] = (),
+    include_prefixes: Iterable[str] = (),
+    exclude_prefixes: Iterable[str] = (),
     max_workers: int = 32,
     max_in_flight: int = 128,
 ) -> None:
-    """Download all objects under `path` on S3 into `dst` with bounded in-flight futures."""
+    """Download objects under `path` on S3 into `dst` (optionally filtered by `include_files` /
+    `include_prefixes` / `exclude_prefixes`) with bounded in-flight futures."""
     s3 = s3 or s3_client()
     bucket, prefix = s3_bucket_prefix(path)
+    inc_f = tuple(f.strip("/") for f in include_files if f)
+    inc_p = tuple(p.strip("/") for p in include_prefixes if p)
+    exc_p = tuple(p.strip("/") for p in exclude_prefixes if p)
+
+    # Fast path: exact file list with no prefix wildcard -> fetch directly without 72k-key ListObjectsV2 pagination!
+    if inc_f and not inc_p:
+        dst.mkdir(parents=True, exist_ok=True)
+        for rel in inc_f:
+            key = f"{prefix}/{rel}" if prefix else rel
+            target = dst / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                data = retry_s3(f"get {key}", lambda k=key: s3.get_object(Bucket=bucket, Key=k)["Body"].read())
+            except Exception as exc:
+                if _is_missing_error(exc):
+                    raise FileNotFoundError(f"{path} is missing {rel}") from exc
+                raise
+            target.write_bytes(data)
+        return
+
     stored = retry_s3(f"list {path}", lambda: s3_stored_sizes(s3, bucket, prefix))
     if not stored:
         raise FileNotFoundError(f"{path} is empty")
+    if inc_f or inc_p or exc_p:
+        stored = {
+            rel: sz
+            for rel, sz in stored.items()
+            if matches_input_filter(
+                rel,
+                include_files=inc_f,
+                include_prefixes=inc_p,
+                exclude_prefixes=exc_p,
+            )
+        }
+    dst.mkdir(parents=True, exist_ok=True)
+    if not stored:
+        return
     for d in {(dst / rel).parent for rel in stored}:
         d.mkdir(parents=True, exist_ok=True)
 
@@ -286,27 +456,76 @@ class DirectoryTreeIOManager(dg.UPathIOManager):
 
     def dump_to_path(self, context: dg.OutputContext, obj: pathlib.Path, path: UPath) -> None:
         fs = path.fs
-        local = local_sizes(obj)
-        with self._lock:
-            self._last_file_count[context.step_key] = len(local)
+        root_obj = pathlib.Path(obj)
+        retained: set[str] = set()
+        next_state: dict | None = None
+        ret_fp = root_obj / RETAINED_MANIFEST
+        if ret_fp.is_file():
+            retained = set(json.loads(ret_fp.read_text(encoding="utf-8")))
+            ret_fp.unlink()
+        st_fp = root_obj / INCREMENTAL_STATE_FILE
+        if st_fp.is_file():
+            next_state = json.loads(st_fp.read_text(encoding="utf-8"))
+            st_fp.unlink()
+
+        local = local_sizes(root_obj)
+        retained -= set(local)
         is_s3 = str(path).startswith("s3://")
         try:
             if is_s3:
                 s3 = self._s3_factory()
                 bucket, prefix = s3_bucket_prefix(path)
                 prior = s3_stored_meta(s3, bucket, prefix)
-                stored = s3_sync_tree(pathlib.Path(obj), path, local, s3=s3, prior=prior)
+                missing_ret = sorted(retained - set(prior))
+                if missing_ret:
+                    raise RuntimeError(
+                        f"{path}: {len(missing_ret)} retained file(s) missing remotely ({', '.join(missing_ret[:5])})"
+                    )
+                expected = {**{r: prior[r][0] for r in retained}, **local}
+                with self._lock:
+                    self._last_file_count[context.step_key] = len(expected)
+                stored = s3_sync_tree(root_obj, path, local, s3=s3, prior=prior, retained=retained)
             else:
-                if fs.exists(path.path):
-                    fs.rm(path.path, recursive=True)
-                fs.put(f"{pathlib.Path(obj)}/", path.path, recursive=True)
-                stored = fsspec_stored_sizes(fs, path.path)
-            missing = sorted(set(local) - set(stored))
-            wrong = sorted(k for k, size in stored.items() if local.get(k, size) != size)
+                if retained:
+                    prior_fs = fsspec_stored_sizes(fs, path.path) if fs.exists(path.path) else {}
+                    missing_ret = sorted(retained - set(prior_fs))
+                    if missing_ret:
+                        raise RuntimeError(
+                            f"{path}: {len(missing_ret)} retained file(s) missing remotely ({', '.join(missing_ret[:5])})"
+                        )
+                    expected = {**{r: prior_fs[r] for r in retained}, **local}
+                    with self._lock:
+                        self._last_file_count[context.step_key] = len(expected)
+                    base_r = path.path.rstrip("/")
+                    for stale_rel in sorted(set(prior_fs) - set(local) - retained):
+                        fs.rm(f"{base_r}/{stale_rel}")
+                    if local:
+                        fs.put(f"{root_obj}/", path.path, recursive=True)
+                    stored = fsspec_stored_sizes(fs, path.path)
+                else:
+                    expected = local
+                    with self._lock:
+                        self._last_file_count[context.step_key] = len(expected)
+                    if fs.exists(path.path):
+                        fs.rm(path.path, recursive=True)
+                    fs.put(f"{root_obj}/", path.path, recursive=True)
+                    stored = fsspec_stored_sizes(fs, path.path)
+            missing = sorted(set(expected) - set(stored))
+            wrong = sorted(k for k, size in stored.items() if expected.get(k, size) != size)
             if missing or wrong:
                 raise RuntimeError(
                     f"{path}: {len(missing)} file(s) missing after the upload ({', '.join(missing[:5])}), "
                     f"{len(wrong)} of another size ({', '.join(wrong[:5])})"
+                )
+            if next_state is not None:
+                asset_name = context.asset_key.path[-1]
+                part_key = context.asset_partition_key if context.has_asset_partitions else None
+                _save_incremental_state(
+                    self._base_path,
+                    asset_name,
+                    part_key,
+                    next_state,
+                    s3=self._s3_factory() if is_s3 else None,
                 )
         finally:
             self._cleanup_step(context.step_key, obj)
@@ -317,9 +536,17 @@ class DirectoryTreeIOManager(dg.UPathIOManager):
             step_key = context.step_context.step.key
         except Exception:  # noqa: BLE001 - InputContext outside a step (e.g. load_asset_value)
             step_key = None
+        inc_f, inc_p, exc_p = _extract_input_filters(context)
         if str(path).startswith("s3://"):
             try:
-                s3_download_tree(path, dst, s3=self._s3_factory())
+                s3_download_tree(
+                    path,
+                    dst,
+                    s3=self._s3_factory(),
+                    include_files=inc_f,
+                    include_prefixes=inc_p,
+                    exclude_prefixes=exc_p,
+                )
             except Exception as exc:
                 shutil.rmtree(dst.parent, ignore_errors=True)
                 if isinstance(exc, FileNotFoundError):
@@ -335,7 +562,33 @@ class DirectoryTreeIOManager(dg.UPathIOManager):
             shutil.rmtree(dst.parent, ignore_errors=True)
             raise FileNotFoundError(f"{path} is empty: materialise {context.asset_key.to_user_string()} first")
         try:
-            fs.get(f"{path.path}/", f"{dst}/", recursive=True)
+            if inc_f or inc_p or exc_p:
+                dst.mkdir(parents=True, exist_ok=True)
+                base_r = path.path.rstrip("/")
+                if inc_f and not inc_p:
+                    for rel in (f.strip("/") for f in inc_f if f):
+                        src_file = f"{base_r}/{rel}"
+                        if not fs.exists(src_file):
+                            raise FileNotFoundError(
+                                f"{path} is empty: materialise {context.asset_key.to_user_string()} first"
+                            )
+                        target = dst / rel
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        fs.get_file(src_file, str(target))
+                else:
+                    stored = fsspec_stored_sizes(fs, path.path)
+                    for rel in stored:
+                        if matches_input_filter(
+                            rel,
+                            include_files=inc_f,
+                            include_prefixes=inc_p,
+                            exclude_prefixes=exc_p,
+                        ):
+                            target = dst / rel
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            fs.get_file(f"{base_r}/{rel}", str(target))
+            else:
+                fs.get(f"{path.path}/", f"{dst}/", recursive=True)
         except Exception:
             shutil.rmtree(dst.parent, ignore_errors=True)
             raise

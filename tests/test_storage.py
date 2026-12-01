@@ -268,3 +268,95 @@ def test_retry_s3_retries_transient_and_stops_on_missing(monkeypatch):
     with pytest.raises(NoSuchKey):
         storage.retry_s3("missing", gone)
     assert len(missing_calls) == 1
+
+
+def test_selective_input_filters_skip_list_and_unneeded_blobs(tmp_path):
+    s3 = FakeS3()
+    s3.objects["dagster/variants/p1/variants.jsonl"] = b'{"name":"s0_b0_s0"}\n'
+    for i in range(50):
+        s3.objects[f"dagster/variants/p1/control/s{i}.png"] = b"PNGDATA"
+        s3.objects[f"dagster/canvases/p1/images/s{i}.png"] = b"BIGCANVAS"
+    s3.objects["dagster/canvases/p1/geometry.jsonl"] = b'{"stem":"s0"}\n'
+    s3.objects["dagster/canvases/p1/hf_native/s0.png"] = b"1X"
+
+    list_calls = []
+    orig_pag = s3.get_paginator
+
+    def tracked_pag(op):
+        list_calls.append(op)
+        return orig_pag(op)
+
+    s3.get_paginator = tracked_pag
+    mgr = storage.DirectoryTreeIOManager(base_path=UPath("s3://test-bucket/dagster"), s3_factory=lambda: s3)
+
+    # Exact include_files bypasses list_objects_v2 completely and fetches only variants.jsonl
+    ctx_exact = dg.build_input_context(
+        asset_key=dg.AssetKey("variants"),
+        definition_metadata={"include_files": ("variants.jsonl",)},
+    )
+    dl_exact = mgr.load_from_path(ctx_exact, UPath("s3://test-bucket/dagster/variants/p1"))
+    assert list_calls == []
+    assert s3.gets == ["dagster/variants/p1/variants.jsonl"]
+    assert _files(dl_exact) == {"variants.jsonl": '{"name":"s0_b0_s0"}\n'}
+    mgr._cleanup_step(None)
+
+    # exclude_prefixes skips all 50 canvases/images/*.png downloads while keeping geometry.jsonl and hf_native/
+    s3.gets.clear()
+    ctx_excl = dg.build_input_context(
+        asset_key=dg.AssetKey("canvases"),
+        definition_metadata={"exclude_prefixes": ("images",)},
+    )
+    dl_excl = mgr.load_from_path(ctx_excl, UPath("s3://test-bucket/dagster/canvases/p1"))
+    assert sorted(s3.gets) == [
+        "dagster/canvases/p1/geometry.jsonl",
+        "dagster/canvases/p1/hf_native/s0.png",
+    ]
+    assert sorted(_files(dl_excl)) == ["geometry.jsonl", "hf_native/s0.png"]
+    mgr._cleanup_step(None)
+
+
+@pytest.mark.parametrize("mode", ["s3", "local"])
+def test_incremental_retained_keys_preserve_remote_and_delete_stale(tmp_path, mode):
+    s3 = FakeS3()
+    if mode == "s3":
+        base = UPath("s3://test-bucket/dagster")
+        mgr = storage.DirectoryTreeIOManager(base_path=base, s3_factory=lambda: s3)
+    else:
+        base = UPath(str(tmp_path / "store" / "dagster"))
+        mgr = storage.DirectoryTreeIOManager(base_path=base)
+
+    # Step 1: initial full upload of 3 files
+    out1 = _tree(
+        tmp_path / "run1",
+        {"images/unchanged.png": "IMG0", "images/stale.png": "OLD", "images/updated.txt": "v1"},
+    )
+    storage.write_incremental_markers(out1, retained=(), state={"v": 1})
+    ctx1 = dg.build_output_context(asset_key=dg.AssetKey("training_set"), partition_key="p1", step_key="s1")
+    mgr.dump_to_path(ctx1, out1, base / "training_set" / "p1")
+    assert mgr.get_metadata(ctx1, out1)["files"] == 3
+
+    state, remote_meta = storage.load_incremental_state(base, "training_set", "p1", s3=s3 if mode == "s3" else None)
+    assert state == {"v": 1}
+    assert set(remote_meta) == {"images/unchanged.png", "images/stale.png", "images/updated.txt"}
+
+    # Step 2: incremental update retaining images/unchanged.png without writing it locally, updating updated.txt, dropping stale.png
+    s3.puts.clear()
+    s3.gets.clear()
+    s3.deletes.clear()
+    out2 = _tree(tmp_path / "run2", {"images/updated.txt": "v2", "images/added.txt": "new"})
+    storage.write_incremental_markers(out2, retained=["images/unchanged.png"], state={"v": 2})
+    ctx2 = dg.build_output_context(asset_key=dg.AssetKey("training_set"), partition_key="p1", step_key="s2")
+    mgr.dump_to_path(ctx2, out2, base / "training_set" / "p1")
+    assert mgr.get_metadata(ctx2, out2)["files"] == 3  # unchanged.png + updated.txt + added.txt
+    if mode == "s3":
+        assert "dagster/training_set/p1/images/unchanged.png" not in s3.puts
+        assert s3.deletes == ["dagster/training_set/p1/images/stale.png"]
+
+    in_ctx = dg.build_input_context(asset_key=dg.AssetKey("training_set"))
+    loaded = mgr.load_from_path(in_ctx, base / "training_set" / "p1")
+    assert _files(loaded) == {
+        "images/unchanged.png": "IMG0",
+        "images/updated.txt": "v2",
+        "images/added.txt": "new",
+    }
+    mgr._cleanup_step(None)
